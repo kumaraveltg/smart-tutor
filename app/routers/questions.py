@@ -19,10 +19,12 @@ from app.routers.question_images import (  # IMAGES
     move_question_images,
     question_folder,
 )
+import re
+from pydantic import BaseModel
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/admin/questions", tags=["Questions"])
+router = APIRouter(prefix="/admin/questions", tags=["Questions"]) 
 
 # Level of a main question. In your tables chapters are level 1 and subchapters
 # level 2, so change this to 3 if questions should continue that numbering.
@@ -74,6 +76,9 @@ def _next_sort_order(db: Session, chapter_id, exercise_no, parent_id) -> int:
      
     return (query.scalar() or 0) + 1
 
+
+def _norm(s: str) -> str:
+    return re.sub(r"\s+", " ", (s or "").strip()).lower()
 
 # ---------------------------------------------------------------- translations
 # (helpers are defined before the routes that use them)
@@ -211,22 +216,26 @@ def list_questions_by_subchapter(subchapter_id: int, lang: str = "en", db: Sessi
 # /admin/questions/bulk/ , so this avoids a 307 redirect.
 @router.post("/bulk/", response_model=schemas.QuestionImportResult, status_code=201)
 def import_questions(payload: schemas.QuestionImportRequest, db: Session = Depends(get_db)):
-    """Create many main questions in one chapter (used by the Excel import).
-
-    Each row carries its own exercise number. Rows with a problem are skipped
-    and reported back; valid rows are saved.
-
-    IMAGES: an optional `images` value per row (file names separated by commas)
-    is saved as image paths. Only names are stored, no file is copied. If a file
-    is not in the images folder the question is still saved and a note is added
-    to `errors` ("Saved, ...").
-    """
     who = payload.created_by or payload.modified_by
     created = 0
+    updated = 0
     errors: list[dict] = []
-    next_order: dict = {}  # (chapter, exercise) -> last sort_order used in this import
+    next_order: dict = {}
 
-    for position, row in enumerate(payload.items, start=2):  # Excel row 1 is the header
+    # Existing main questions of this chapter, grouped by (exercise, text).
+    # Each match is used once, so two identical rows in one file still
+    # map to two different questions.
+    existing: dict = {}
+    for q in (
+        db.query(models.Question)
+        .filter(models.Question.chapter_id == payload.chapter_id,
+                models.Question.parent_id.is_(None))
+        .order_by(models.Question.sort_order)
+        .all()
+    ):
+        existing.setdefault((_clean_exercise(q.exercise_no), _norm(q.question_text)), []).append(q)
+
+    for position, row in enumerate(payload.items, start=2):
         row_no = row.row or position
         text = (row.question_text or "").strip()
         if not text:
@@ -234,14 +243,29 @@ def import_questions(payload: schemas.QuestionImportRequest, db: Session = Depen
             continue
 
         exercise = _clean_exercise(row.exercise_no)
-        key = (payload.chapter_id, exercise)
-        if key in next_order:
-            next_order[key] += 1
-        else:
-            next_order[key] = _next_sort_order(db, payload.chapter_id, exercise, None)
+        translation = (row.language_translation or "").strip() or None
+        match_list = existing.get((exercise, _norm(text)))
 
         try:
-            with db.begin_nested():  # savepoint: a bad row is undone, the rest are kept
+            with db.begin_nested():
+                if match_list:
+                    # ---- UPDATE existing question ----
+                    q = match_list.pop(0)
+                    q.question_text = text
+                    q.language_translation = translation
+                    q.modified_by = payload.modified_by or who
+                    db.flush()
+                    updated += 1
+                    # Images are not re-added on update, to avoid duplicates.
+                    continue
+
+                # ---- INSERT new question ----
+                key = (payload.chapter_id, exercise)
+                if key in next_order:
+                    next_order[key] += 1
+                else:
+                    next_order[key] = _next_sort_order(db, payload.chapter_id, exercise, None)
+
                 data = dict(
                     exercise_no=exercise,
                     sort_order=next_order[key],
@@ -250,32 +274,138 @@ def import_questions(payload: schemas.QuestionImportRequest, db: Session = Depen
                     medium_id=payload.medium_id,
                     chapter_id=payload.chapter_id,
                     question_text=text,
-                    language_translation=(row.language_translation or "").strip() or None,
+                    language_translation=translation,
                     created_by=who,
                     modified_by=payload.modified_by or who,
                 )
-                _set_level(db, data)  # sets level_no, same as create_question
+                _set_level(db, data)
                 new_question = models.Question(**_only_columns(data))
                 db.add(new_question)
-                db.flush()  # sends the INSERT now, so a DB error is caught on this row
+                db.flush()
 
                 image_cell = getattr(row, "images", None)
                 if image_cell:
-                    folder = folder_from_ids(payload.class_id, payload.subject_id, payload.chapter_id, exercise)
+                    folder = folder_from_ids(payload.class_id, payload.subject_id,
+                                             payload.chapter_id, exercise)
                     for warning in add_imported_images(db, new_question.question_id, folder, image_cell):
                         errors.append({"row": row_no, "reason": f"Saved, {warning}"})
-            created += 1
+                created += 1
         except Exception as exc:
-          if payload.debug:
-            logger.exception("Import failed at row %s: %s", row_no, text[:80])
-          errors.append({"row": row_no, "reason": str(getattr(exc, "orig", exc))[:300]})
-    
+            if payload.debug:
+                logger.exception("Import failed at row %s: %s", row_no, text[:80])
+            errors.append({"row": row_no, "reason": str(getattr(exc, "orig", exc))[:300]})
+
     if payload.debug:
-        logger.info("Import chapter=%s rows=%s created=%s failed=%s",
-                    payload.chapter_id, len(payload.items), created, len(errors))
-        
+        logger.info("Import chapter=%s rows=%s created=%s updated=%s failed=%s",
+                    payload.chapter_id, len(payload.items), created, updated, len(errors))
+
     _commit(db)
-    return {"created": created, "errors": errors}
+    return {"created": created, "updated": updated, "errors": errors}
+
+
+
+# ------------------------------------------------------------------
+# JSON import for questions (English + Tamil together).
+# PASTE this block into app/routers/questions.py, right AFTER the
+# existing import_questions() "/bulk/" route and BEFORE "/{question_id}".
+# It must stay above "/{question_id}" so "import-json" is not read as an id.
+#
+# Also add this near the top of the file with the other imports:
+#     from pydantic import BaseModel
+# ------------------------------------------------------------------
+
+class JsonQuestionIn(BaseModel):
+    sort_order: int | None = None
+    translations: dict[str, str]          # {"en": "...", "ta": "..."}
+
+
+class JsonExerciseIn(BaseModel):
+    exercise_no: str | None = None
+    questions: list[JsonQuestionIn]
+
+
+class JsonImportRequest(BaseModel):
+    class_id: int
+    subject_id: int
+    medium_id: int
+    chapter_id: int
+    created_by: str | None = None
+    exercises: list[JsonExerciseIn]
+
+
+# Trailing slash on purpose (same reason as "/bulk/").
+@router.post("/import-json/", status_code=201)
+def import_questions_json(payload: JsonImportRequest, db: Session = Depends(get_db)):
+    """Create questions from the JSON made from the textbook pages.
+
+    English goes into st_questions; every other language in `translations`
+    (e.g. "ta") goes into the translations table, so nothing is machine
+    translated. A question whose chapter + exercise + sort_order already
+    exists is skipped, so importing the same file twice does not duplicate.
+    """
+    who = payload.created_by
+    now = datetime.now(timezone.utc)
+    created = 0
+    skipped = 0
+    errors: list[dict] = []
+
+    for ex in payload.exercises:
+        exercise = _clean_exercise(ex.exercise_no)
+        for position, q in enumerate(ex.questions, start=1):
+            label = f"Exercise {exercise or '-'} Q{q.sort_order or position}"
+            english = (q.translations.get("en") or "").strip()
+            if not english:
+                errors.append({"item": label, "reason": "English text is empty"})
+                continue
+
+            order = q.sort_order or position
+            dup = db.query(models.Question.question_id).filter(
+                models.Question.chapter_id == payload.chapter_id,
+                models.Question.sort_order == order,
+                models.Question.exercise_no.is_(None) if exercise is None
+                else models.Question.exercise_no == exercise,
+            ).first()
+            if dup:
+                skipped += 1
+                continue
+
+            try:
+                with db.begin_nested():  # savepoint: a bad question is undone, the rest are kept
+                    data = dict(
+                        exercise_no=exercise,
+                        sort_order=order,
+                        class_id=payload.class_id,
+                        subject_id=payload.subject_id,
+                        medium_id=payload.medium_id,
+                        chapter_id=payload.chapter_id,
+                        question_text=english,
+                        # the list page shows this column, same as the Excel import
+                        language_translation=(q.translations.get("ta") or "").strip() or None,
+                        created_by=who,
+                        modified_by=who,
+                    )
+                    _set_level(db, data)
+                    new_question = models.Question(**_only_columns(data))
+                    db.add(new_question)
+                    db.flush()  # gets question_id and catches a DB error on this question
+
+                    for lang, text in q.translations.items():
+                        text = (text or "").strip()
+                        if lang == "en" or not text:
+                            continue
+                        db.add(QuestionTranslation(
+                            question_id=new_question.question_id,
+                            lang_code=lang,
+                            question_text=text,
+                            created_by=who, created_on=now,
+                            modified_by=who, modified_on=now,
+                        ))
+                created += 1
+            except Exception as exc:
+                errors.append({"item": label, "reason": str(getattr(exc, "orig", exc))[:300]})
+
+    _commit(db)
+    return {"created": created, "skipped_existing": skipped, "errors": errors}
 
 
 @router.get("/{question_id}", response_model=schemas.QuestionOut)
