@@ -1,7 +1,9 @@
+import json
 import logging
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+import pymupdf
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy import and_, func
@@ -9,6 +11,7 @@ from sqlalchemy import inspect as sa_inspect
 from app import models, schemas
 from app import image_service as imgs  # IMAGES
 from app.database import get_db
+from app import textbook_extract as tbx  # TEXTBOOK PDF -> JSON
 from app.models import Question, QuestionTranslation
 from app.schemas import QuestionTranslationIn, QuestionTranslationOut, QuestionOut, QuestionListOut
 from app.routers.translate import translate_text  # <-- adjust path if translate.py lives elsewhere
@@ -332,6 +335,20 @@ class JsonImportRequest(BaseModel):
     created_by: str | None = None
     exercises: list[JsonExerciseIn]
 
+def _save_translations(db: Session, question_id: int, translations: dict, who, now) -> None:
+    """Upsert non-English texts without committing (safe inside a savepoint)."""
+    for lang, text in translations.items():
+        text = (text or "").strip()
+        if lang == "en" or not text:
+            continue
+        row = db.get(QuestionTranslation, (question_id, lang))
+        if row is None:
+            row = QuestionTranslation(question_id=question_id, lang_code=lang,
+                                      created_by=who, created_on=now)
+            db.add(row)
+        row.question_text = text
+        row.modified_by = who
+        row.modified_on = now
 
 # Trailing slash on purpose (same reason as "/bulk/").
 @router.post("/import-json/", status_code=201)
@@ -346,7 +363,7 @@ def import_questions_json(payload: JsonImportRequest, db: Session = Depends(get_
     who = payload.created_by
     now = datetime.now(timezone.utc)
     created = 0
-    skipped = 0
+    updated = 0
     errors: list[dict] = []
 
     for ex in payload.exercises:
@@ -359,18 +376,27 @@ def import_questions_json(payload: JsonImportRequest, db: Session = Depends(get_
                 continue
 
             order = q.sort_order or position
-            dup = db.query(models.Question.question_id).filter(
+            tamil = (q.translations.get("ta") or "").strip() or None
+            existing = db.query(models.Question).filter(
                 models.Question.chapter_id == payload.chapter_id,
                 models.Question.sort_order == order,
                 models.Question.exercise_no.is_(None) if exercise is None
                 else models.Question.exercise_no == exercise,
             ).first()
-            if dup:
-                skipped += 1
-                continue
 
             try:
-                with db.begin_nested():  # savepoint: a bad question is undone, the rest are kept
+                with db.begin_nested():
+                    if existing:
+                        # ---- same exercise + position: refresh the text ----
+                        existing.question_text = english
+                        existing.language_translation = tamil
+                        existing.modified_by = who
+                        db.flush()
+                        _save_translations(db, existing.question_id, q.translations, who, now)
+                        updated += 1
+                        continue
+
+                    # ---- new question ----
                     data = dict(
                         exercise_no=exercise,
                         sort_order=order,
@@ -379,33 +405,75 @@ def import_questions_json(payload: JsonImportRequest, db: Session = Depends(get_
                         medium_id=payload.medium_id,
                         chapter_id=payload.chapter_id,
                         question_text=english,
-                        # the list page shows this column, same as the Excel import
-                        language_translation=(q.translations.get("ta") or "").strip() or None,
+                        language_translation=tamil,
                         created_by=who,
                         modified_by=who,
                     )
                     _set_level(db, data)
                     new_question = models.Question(**_only_columns(data))
                     db.add(new_question)
-                    db.flush()  # gets question_id and catches a DB error on this question
-
-                    for lang, text in q.translations.items():
-                        text = (text or "").strip()
-                        if lang == "en" or not text:
-                            continue
-                        db.add(QuestionTranslation(
-                            question_id=new_question.question_id,
-                            lang_code=lang,
-                            question_text=text,
-                            created_by=who, created_on=now,
-                            modified_by=who, modified_on=now,
-                        ))
+                    db.flush()
+                    _save_translations(db, new_question.question_id, q.translations, who, now)
                 created += 1
             except Exception as exc:
                 errors.append({"item": label, "reason": str(getattr(exc, "orig", exc))[:300]})
 
     _commit(db)
-    return {"created": created, "skipped_existing": skipped, "errors": errors}
+    return {"created": created, "updated": updated, "errors": errors}
+
+
+# ------------------------------------------------------------------
+# TEXTBOOK PDF -> JSON  (nothing is saved here)
+# Reads the exercise questions from the English + Tamil textbook PDFs and
+# returns them in the SAME format as /import-json/ above. The page then shows
+# the preview and saves through /import-json/, or downloads the JSON.
+# Needs:  pip install pymupdf python-multipart
+# ------------------------------------------------------------------
+
+def _open_pdf(upload: UploadFile, label: str) -> pymupdf.Document:
+    try:
+        return pymupdf.open(stream=upload.file.read(), filetype="pdf")
+    except Exception:
+        raise HTTPException(422, f"{label} file is not a readable PDF")
+
+
+# Plain "def" (not async): FastAPI runs it in a worker thread, so a big PDF
+# does not block other requests while it is being read.
+@router.post("/extract-pdf/")
+def extract_from_textbook(
+    exercises: str = Form(..., description='JSON list: [{"exercise":"2.4","en_pages":"61","ta_pages":"62"}]'),
+    split_parts: bool = Form(False),
+    en_pdf: UploadFile = File(...),
+    ta_pdf: UploadFile | None = File(None),
+):
+    try:
+        jobs = json.loads(exercises)
+        assert isinstance(jobs, list) and jobs
+    except Exception:
+        raise HTTPException(422, "exercises must be a non-empty JSON list")
+
+    en_doc = _open_pdf(en_pdf, "English")
+    ta_doc = _open_pdf(ta_pdf, "Tamil") if ta_pdf is not None and ta_pdf.filename else None
+
+    questions, warnings = [], []
+    try:
+        for job in jobs:
+            ex = str(job.get("exercise", "")).strip()
+            try:
+                questions.extend(tbx.run_one(ex, en_doc, job.get("en_pages"), ta_doc, job.get("ta_pages")))
+            except tbx.ExtractError as exc:
+                warnings.append(f"Exercise {ex or '?'}: {exc}")
+            except Exception as exc:  # unexpected layout: report it, keep the other exercises
+                logger.exception("textbook extract failed for exercise %s", ex)
+                warnings.append(f"Exercise {ex or '?'}: could not read ({exc})")
+    finally:
+        en_doc.close()
+        if ta_doc is not None:
+            ta_doc.close()
+
+    result = tbx.to_import_format(questions, split_parts)
+    result["warnings"] = warnings
+    return result
 
 
 @router.get("/{question_id}", response_model=schemas.QuestionOut)
