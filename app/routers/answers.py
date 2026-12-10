@@ -16,6 +16,10 @@ import random, time
 from app.routers.question_images import QuestionImage
 from app.routers.translate import translate_text as shared_translate, TranslationError
 from app import ai_index
+import logging
+logger = logging.getLogger(__name__)
+import app.web_answer_extract as wex 
+from starlette.concurrency import run_in_threadpool
 
 
 router = APIRouter(prefix="/admin/answers", tags=["Answers"])
@@ -371,3 +375,110 @@ def import_answers(data: AnswerImportIn,background: BackgroundTasks, db: Session
     for aid, docs in to_index:
      background.add_task(ai_index.index_answer_docs, aid, docs)
     return {"created": created, "errors": errors}
+
+class JsonStepIn(BaseModel):
+    step_text: str
+    translations: Dict[str, str] = {}      # {"ta": "..."} optional
+
+
+class JsonAnswerIn(BaseModel):
+    exercise_no: str
+    sort_order: int
+    final_answer: str = ""
+    steps: List[JsonStepIn]
+
+
+class JsonAnswerImport(BaseModel):
+    chapter_id: int
+    auto_translate: bool = False           # fill empty Tamil with Google Translate
+    replace_existing: bool = False         # replace this teacher's existing answer
+    answers: List[JsonAnswerIn]
+
+
+@router.post("/import-json/", status_code=201)
+@router.post("/import-json", include_in_schema=False)
+def import_answers_json(data: JsonAnswerImport, background: BackgroundTasks,
+                        db: Session = Depends(get_db),
+                        user: models.User = Depends(get_current_user)):
+    """Create answers from JSON. Each answer is matched to its question by
+    chapter + exercise_no + sort_order (same rule as questions/import-json)."""
+    require_teacher(user)
+    uid = _user_id(user)
+    created = updated = 0
+    errors: list = []
+    to_index: list = []
+
+    for a in data.answers:
+        label = f"Exercise {a.exercise_no} Q{a.sort_order}"
+        steps_in = [s for s in a.steps if (s.step_text or "").strip()]
+        if not steps_in:
+            errors.append({"item": label, "reason": "No steps"})
+            continue
+
+        q = (db.query(models.Question)
+               .filter(models.Question.chapter_id == data.chapter_id,
+                       models.Question.exercise_no == a.exercise_no.strip(),
+                       models.Question.sort_order == a.sort_order)
+               .order_by(models.Question.question_id).first())
+        if not q:
+            errors.append({"item": label, "reason": "Question not found in this chapter"})
+            continue
+
+        existing = (db.query(Answer)
+                      .filter(Answer.question_id == q.question_id, Answer.teacher_id == uid)
+                      .first())
+        if existing and not data.replace_existing:
+            errors.append({"item": label, "reason": "You already have an answer; skipped"})
+            continue
+
+        try:
+            with db.begin_nested():            # one bad answer does not stop the rest
+                ans = existing
+                if ans is None:
+                    ans = Answer(question_id=q.question_id, teacher_id=uid, final_answer="")
+                    db.add(ans)
+                    db.flush()
+                ans.final_answer = a.final_answer or ""
+                steps = [
+                    SimpleNamespace(
+                        step_no=n,
+                        step_text=s.step_text.strip(),
+                        images=[],
+                        graph=None,
+                        translations=[
+                            SimpleNamespace(language_code=lang, step_text=(txt or "").strip() or None)
+                            for lang, txt in (s.translations or {}).items()
+                            if lang in TARGET_LANGUAGES
+                        ],
+                    )
+                    for n, s in enumerate(steps_in, start=1)
+                ]
+                _fill_steps(db, ans, steps, auto_translate=data.auto_translate)
+                db.flush()
+                to_index.append((ans.answer_id, ai_index.answer_to_docs(ans)))
+            if existing:
+                updated += 1
+            else:
+                created += 1
+        except Exception as exc:
+            logger.warning("answer json import failed for %s: %s", label, exc)
+            errors.append({"item": label, "reason": "Could not save this answer"})
+
+    db.commit()
+    for aid, docs in to_index:
+        background.add_task(ai_index.index_answer_docs, aid, docs)
+    return {"created": created, "updated": updated, "errors": errors}
+
+class WebExtractIn(BaseModel):
+    exercise: str
+    url: str
+    ta_url: str | None = None
+    max_q: int | None = None
+
+
+@router.post("/extract-web/")                      # /admin/answers/extract-web/
+async def extract_answers_web(body: WebExtractIn):  # add the same auth dependency as your other answer endpoints
+    try:
+        return await run_in_threadpool(wex.run, body.url, body.exercise, body.ta_url, body.max_q)
+    except wex.WebExtractError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))

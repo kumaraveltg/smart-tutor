@@ -23,6 +23,7 @@ SYMBOL_MAP = {
     "…": r"\ldots ", "·": r"\cdot ", "°": r"^{\circ}", "√": r"\sqrt ", "π": r"\pi ",
     "θ": r"\theta ", "α": r"\alpha ", "β": r"\beta ", "γ": r"\gamma ", "Δ": r"\Delta ",
     "∑": r"\sum ", "′": "'", "{": r"\{", "}": r"\}",
+    "~": r"\sim ", "∼": r"\sim ", "≅": r"\cong ",       # a bare ~ is only a space in LaTeX
 }
 # glyphs whose meaning depends on the font
 FONT_SYMBOL_MAP = {
@@ -35,6 +36,19 @@ FONT_SYMBOL_MAP = {
     ("SymbolMT", "£"): r"\leq ", ("SymbolMT", "´"): r"\times ", ("SymbolMT", "-"): "-",
     ("SymbolMT", "¹"): r"\neq ", ("SymbolMT", "¥"): r"\infty ", ("SymbolMT", "p"): r"\pi ",
 }
+# EuclidSymbol shares the Symbol encoding; extra Symbol-encoded signs seen in the textbooks
+FONT_SYMBOL_MAP.update({("SymbolMT", "Þ"): r"\Rightarrow ", ("SymbolMT", "Û"): r"\Leftrightarrow ",
+                        ("SymbolMT", "Ç"): r"\cap ", ("SymbolMT", "È"): r"\cup ",
+                        ("SymbolMT", "Ì"): r"\subset ", ("SymbolMT", "Í"): r"\subseteq ",
+                        ("SymbolMT", "¸"): r"\div ", ("SymbolMT", "±"): r"\pm "})
+FONT_SYMBOL_MAP.update({("EuclidSymbol", ch): tok for (f, ch), tok in list(FONT_SYMBOL_MAP.items())
+                        if f == "SymbolMT" and ch not in ("p", "-")})
+# geometry signs: parallel, triangle, degree, angle, perpendicular
+FONT_SYMBOL_MAP.update({("EuclidExtra", "\uf050"): r"\parallel ", ("EuclidExtra", "\uf056"): r"\triangle ",
+                        ("EuclidExtra", "\uf06f"): r"\circ ", ("EuclidSymbol", "D"): r"\triangle ",
+                        ("EuclidSymbol", "Ð"): r"\angle ", ("EuclidSymbol", "^"): r"\perp ",
+                        ("EuclidSymbol", "∠"): r"\angle ", ("Symbol", "∠"): r"\angle ",
+                        ("EuclidSymbol", "@"): r"\cong ", ("SymbolMT", "@"): r"\cong "})
 BRACE_TOP, BRACE_MID, BRACE_BOT, BRACE_EXT = "\uf8f1", "\uf8f2", "\uf8f3", "\uf8f4"
 BRACE_GLYPHS = {BRACE_TOP, BRACE_MID, BRACE_BOT, BRACE_EXT}
 
@@ -164,7 +178,7 @@ def page_units(page):
             for span in line["spans"]:
                 font, size = span["font"], span["size"]
                 base = span["origin"][1]
-                if base < 0.045 * H or base > 0.90 * H:          # running header / footer
+                if base < 0.045 * H or base > 0.915 * H:         # running header / footer (page no. sits at ~0.92H, content ends ~0.91H)
                     continue
                 raw = span["chars"]
                 raw_txt = "".join(c["c"] for c in raw).rstrip()
@@ -185,7 +199,7 @@ def page_units(page):
                     # every maths glyph is its own unit (MathType writes them out of order)
                     for c in chars:
                         ch = c["c"]
-                        if ch.isspace():
+                        if ch.isspace() or 9.5 <= size <= 10.5:    # 10pt = letters on a diagram
                             continue
                         x0, y0, x1, y1 = c["bbox"]
                         units.append(Unit(x0, x1, y0, y1, c["origin"][1], size, "math", ch, font))
@@ -347,7 +361,7 @@ def build_row(units, as_math=False):
     if as_math:
         out = []
         for i, g in enumerate(groups):
-            s = g["s"] if g["t"] == "m" else r"\text{" + g["s"] + "}"
+            s = g["s"] if g["t"] == "m" or re.fullmatch(r"[\d.,+\-=]+", g["s"]) else r"\text{" + g["s"] + "}"
             if i and gap(groups[i - 1], g) > 0.15 * g["size"]:
                 out.append(r"\ ")
             out.append(s)
@@ -367,7 +381,13 @@ def build_row(units, as_math=False):
         if i and gap(groups[i - 1], g) > 0.12 * g["size"] and not seg.startswith((",", ";", ".")):
             out.append(" ")
         out.append(seg)
-    return "".join(out)
+    res = "".join(out)
+    # (ii) (iii) are often set in the maths font, so they arrive wrapped as maths and the
+    # part-splitter cannot see them. Turn them back into plain text labels.
+    res = re.sub(rf"\$\(\$({ROMAN})\$\)\$", r" (\1) ", res)       # $($ii$)$
+    res = re.sub(rf"\$\(\$({ROMAN})\$\)", r" (\1) $", res)          # $($iii$)a_{22}..$
+    res = re.sub(r"\$\((i{1,3}|iv|vi?)\)\$", r" (\1) ", res)          # $(i)$
+    return res
 
 
 def tidy_latex(s):
@@ -382,9 +402,34 @@ def build_block(units, as_math=False, joiner=" "):
 
 
 # --------------------------------------------------------------------------- structure: fractions, cases
+def _radical(d):
+    """The root sign in these PDFs is a filled vector polygon (about 10 straight segments),
+    not a font glyph. Returns its geometry, or None if the drawing is not a radical."""
+    items = d["items"]
+    if len(items) < 8 or any(i[0] != "l" for i in items):
+        return None
+    r = d["rect"]
+    slanted = any(abs(i[1].x - i[2].x) > 0.5 and abs(i[1].y - i[2].y) > 0.5 for i in items)
+    tops = [(min(i[1].x, i[2].x), max(i[1].x, i[2].x)) for i in items
+            if abs(i[1].y - i[2].y) < 0.3 and abs(i[1].y - r.y0) < 0.3 and abs(i[2].x - i[1].x) >= 3]
+    if not slanted or not tops:
+        return None
+    bx0, bx1 = max(tops, key=lambda t: t[1] - t[0])      # the bar drawn over the radicand
+    return {"x0": r.x0, "bar_x0": bx0, "bar_x1": bx1, "top": r.y0, "bottom": r.y1}
+
+
+def find_radicals(page):
+    return [rad for d in page.get_drawings() if (rad := _radical(d))]
+
+
 def fraction_bars(page):
     bars = []
     for d in page.get_drawings():
+        color = d.get("color")
+        if color and max(color) - min(color) > 0.3 and (d.get("width") or 0) > 1:
+            continue                     # thick coloured line = part of a diagram
+        if _radical(d):                  # the top edge of a root sign is NOT a fraction bar
+            continue
         # A path that contains curves is a decoration (e.g. the rounded banner
         # behind "பயிற்சி 2.6"). Its straight top/bottom edges are NOT fraction bars.
         if any(item[0] in ("c", "qu") for item in d["items"]):
@@ -406,20 +451,95 @@ def fraction_bars(page):
     return uniq
 
 
-def apply_fractions(units, bars):
-    """Replace numerator/denominator units with one \\frac atom. Shortest (innermost) bars first."""
-    for x0, x1, y in sorted(bars, key=lambda b: b[1] - b[0]):
-        inside = [u for u in units if x0 - 1.5 <= u.xc <= x1 + 1.5]
-        num = [u for u in inside if y - 16 < u.base <= y + 0.8]
-        den = [u for u in inside if u.y0 >= y - 2.5 and u.base < y + 20 and u not in num]
-        # denominator must start right under the bar
-        den = [u for u in den if u.y0 - y < 6 or u.kind == "atom"]
-        if not num or not den:
+def _nearest_row(cands, pick):
+    """Of the candidates above/below a fraction bar keep only the row touching the bar
+    (pick=max for the numerator, min for the denominator) plus its sub/superscripts."""
+    S = max(u.size for u in cands)
+    normal = [u for u in cands if u.size >= 0.8 * S or u.kind == "atom"]
+    b = pick(u.base for u in normal)
+    return [u for u in cands if (u in normal and abs(u.base - b) <= 4)
+            or (u not in normal and b - 9 <= u.base <= b + 5)]
+
+
+def _fraction(units, x0, x1, y):
+    inside = [u for u in units if x0 - 1.5 <= u.xc <= x1 + 1.5]
+    above = [u for u in inside if y - 16 < u.base <= y + 0.8]
+    below = [u for u in inside if u.y0 >= y - 2.5 and u.base < y + 26 and u not in above]
+    if not above or not below:
+        return units
+    num, den = _nearest_row(above, max), _nearest_row(below, min)
+    # the denominator (as a group) must start right under the bar. Checked on the group,
+    # not on each glyph: in "x^2 - 1/2 x + 1/16" the plain glyphs start ~9pt lower than the
+    # nested fractions' numerators, but they are still part of the denominator.
+    if min(u.y0 for u in den) - y >= 6:
+        return units
+    size = max(u.size for u in num + den)
+    latex = r"\frac{" + build_block(num, True) + "}{" + build_block(den, True) + "}"
+    atom = Unit(x0, x1, min(u.y0 for u in num), max(u.y1 for u in den), y + 0.27 * size, size, "atom", latex)
+    return [u for u in units if u not in num and u not in den] + [atom]
+
+
+def _root(units, r):
+    inside = [u for u in units if r["bar_x0"] - 1 <= u.xc <= r["bar_x1"] + 1
+              and r["top"] - 3 <= u.y0 and u.y1 <= r["bottom"] + 3]
+    if not inside:
+        return units
+    latex = r"\sqrt{" + build_block(inside, True) + "}"
+    atom = Unit(r["x0"], r["bar_x1"], r["top"], r["bottom"],
+                statistics.median(u.base for u in inside), max(u.size for u in inside), "atom", latex)
+    return [u for u in units if u not in inside] + [atom]
+
+
+def find_abs_bars(page):
+    """|x| bars are drawn as thin vertical strokes, not glyphs. Pair equal-height strokes left to right."""
+    segs = []
+    for d in page.get_drawings():
+        if any(i[0] in ("c", "qu") for i in d["items"]) or _radical(d):
             continue
-        size = max(u.size for u in num + den)
-        latex = r"\frac{" + build_block(num, True) + "}{" + build_block(den, True) + "}"
-        atom = Unit(x0, x1, min(u.y0 for u in num), max(u.y1 for u in den), y + 0.27 * size, size, "atom", latex)
-        units = [u for u in units if u not in num and u not in den] + [atom]
+        for i in d["items"]:
+            if i[0] == "l" and abs(i[1].x - i[2].x) < 0.4 and abs(i[1].y - i[2].y) >= 9:
+                segs.append((i[1].x, min(i[1].y, i[2].y), max(i[1].y, i[2].y)))
+    segs.sort()
+    pairs, used = [], set()
+    for a in range(len(segs)):
+        if a in used:
+            continue
+        for b in range(a + 1, len(segs)):
+            if b in used:
+                continue
+            if (abs(segs[a][1] - segs[b][1]) < 2 and abs(segs[a][2] - segs[b][2]) < 2
+                    and 0 < segs[b][0] - segs[a][0] < 250):
+                pairs.append({"x0": segs[a][0], "x1": segs[b][0], "top": segs[a][1], "bottom": segs[a][2]})
+                used.update((a, b))
+                break
+    return pairs
+
+
+def _abs(units, ab):
+    inside = [u for u in units if ab["x0"] < u.xc < ab["x1"]
+              and ab["top"] - 1 <= (u.y0 + u.y1) / 2 <= ab["bottom"] + 1]
+    if not inside:
+        return units
+    S = max(u.size for u in inside)
+    base = statistics.median(u.base for u in inside if u.size >= 0.8 * S or u.kind == "atom")
+    latex = r"\left|" + build_block(inside, True) + r"\right|"
+    atom = Unit(ab["x0"], ab["x1"], ab["top"], ab["bottom"], base, S, "atom", latex)
+    return [u for u in units if u not in inside] + [atom]
+
+
+def apply_structures(units, bars, roots, abs_bars=()):
+    """Fractions, roots and |..| together, narrowest (innermost) first, so a root inside a
+    numerator, or a fraction inside a root, is built before the thing that contains it."""
+    todo = [(b[1] - b[0], "frac", b) for b in bars] + \
+           [(r["bar_x1"] - r["bar_x0"], "root", r) for r in roots] + \
+           [(a["x1"] - a["x0"], "abs", a) for a in abs_bars]
+    for _, kind, obj in sorted(todo, key=lambda t: t[0]):
+        if kind == "frac":
+            units = _fraction(units, *obj)
+        elif kind == "root":
+            units = _root(units, obj)
+        else:
+            units = _abs(units, obj)
     return units
 
 
@@ -451,10 +571,139 @@ def apply_cases(units):
         units = [u for u in units if u not in brace and u not in inner] + [atom]
 
 
+# big ( ) and [ ] are drawn from stacked pieces: top, extension (repeated), bottom
+BIG_DELIMS = {}
+for _chars, _tok in ((("", "", ""), "("), (("", "", ""), ")"),
+                     (("", "", ""), "["), (("", "", ""), "]")):
+    for _c in _chars:
+        BIG_DELIMS[_c] = _tok
+
+
+BIG_TOPS = {"\uf8eb", "\uf8f6", "\uf8ee", "\uf8f9"}
+BIG_BOTS = {"\uf8ed", "\uf8f8", "\uf8f0", "\uf8fb"}
+
+
+def _delim_columns(units):
+    """Group the stacked pieces of every big bracket into one record per bracket column.
+    top piece opens a column, extension pieces continue it, bottom piece closes it."""
+    pieces = sorted([u for u in units if u.kind == "math" and u.text in BIG_DELIMS],
+                    key=lambda u: (round(u.x0, 0), u.y0))
+    cols = []
+    for u in pieces:
+        open_col = next((c for c in cols if not c["closed"] and abs(c["x0"] - u.x0) < 1.5), None)
+        if u.text in BIG_TOPS or open_col is None:
+            open_col = {"pieces": [], "x0": u.x0, "x1": u.x1, "top": u.y0, "bot": u.y1,
+                        "tok": BIG_DELIMS[u.text], "font": u.font, "closed": False}
+            cols.append(open_col)
+        open_col["pieces"].append(u)
+        open_col["top"], open_col["bot"] = min(open_col["top"], u.y0), max(open_col["bot"], u.y1)
+        open_col["x1"] = max(open_col["x1"], u.x1)
+        if u.text in BIG_BOTS:
+            open_col["closed"] = True
+    return cols
+
+
+def _pair_delims(cols):
+    """Match each left bracket with its right bracket (same height), nesting allowed."""
+    pairs, stack, singles = [], [], []
+    for c in sorted(cols, key=lambda c: c["x0"]):
+        if c["tok"] in "([":
+            stack.append(c)
+            continue
+        want = "(" if c["tok"] == ")" else "["
+        for i in range(len(stack) - 1, -1, -1):
+            s = stack[i]
+            if s["tok"] == want and abs(s["top"] - c["top"]) < 3 and abs(s["bot"] - c["bot"]) < 3:
+                pairs.append((s, c))
+                del stack[i]
+                break
+        else:
+            singles.append(c)
+    return pairs, singles + stack
+
+
+def _cells(row_units, gap=9.0):
+    """Split one matrix row into cells: a horizontal gap wider than ~0.75em starts a new cell."""
+    cells, right = [], None
+    for u in sorted(row_units, key=lambda u: u.x0):
+        if cells and u.x0 - right <= gap:
+            cells[-1].append(u)
+            right = max(right, u.x1)
+        else:
+            cells.append([u])
+            right = u.x1
+    return cells
+
+
+def _matrix_latex(rows, env):
+    """rows = split_rows() result of the units inside a bracket pair. Returns latex or None."""
+    grid = [_cells(r["units"]) for r in rows]
+    if len(rows) < 2 and (not grid or len(grid[0]) < 2):
+        return None                                   # an ordinary bracketed expression
+    # columns: sweep cells left to right, a cell that starts after the current column ends opens a new one
+    spans = sorted((min(u.x0 for u in c), max(u.x1 for u in c)) for row in grid for c in row)
+    colspans = []
+    for a, b in spans:
+        if colspans and a <= colspans[-1][1] + 2:
+            colspans[-1][1] = max(colspans[-1][1], b)
+        else:
+            colspans.append([a, b])
+    out_rows = []
+    for row in grid:
+        line = [""] * len(colspans)
+        for c in row:
+            a = min(u.x0 for u in c)
+            k = next(i for i, (x0, x1) in enumerate(colspans) if a <= x1 + 2)
+            line[k] = build_row(c, True)
+        out_rows.append(" & ".join(line))
+    return r"\begin{" + env + "}" + r" \\ ".join(out_rows) + r"\end{" + env + "}"
+
+
+def apply_big_delims(units):
+    """Big ( ) [ ] are stacks of glyph pieces. Each stack becomes one unit. A bracket pair that
+    encloses a grid of entries becomes a \\begin{pmatrix}..\\end{pmatrix} atom (rows and columns
+    rebuilt from the positions); any other pair becomes plain ( ) around its normal content."""
+    cols = _delim_columns(units)
+    if not cols:
+        return units
+    gone = {id(p) for c in cols for p in c["pieces"]}
+    cur = [u for u in units if id(u) not in gone]
+    pairs, singles = _pair_delims(cols)
+
+    def token(c, base, size):
+        return Unit(c["x0"], c["x1"], c["top"], c["bot"], base, size, "math", c["tok"], c["font"])
+
+    for L, R in sorted(pairs, key=lambda p: p[1]["x1"] - p[0]["x0"]):
+        inner = [u for u in cur if L["x1"] - 0.5 <= u.xc <= R["x0"] + 0.5
+                 and L["top"] - 3 <= (u.y0 + u.y1) / 2 <= L["bot"] + 3]
+        if not inner:
+            cur += [token(L, (L["top"] + L["bot"]) / 2 + 3.5, 12), token(R, (R["top"] + R["bot"]) / 2 + 3.5, 12)]
+            continue
+        rows = split_rows(inner)
+        sizes = [u.size for u in inner if u.kind != "atom"] or [12]
+        size = statistics.median(sizes)
+        env = "pmatrix" if L["tok"] == "(" else "bmatrix"
+        latex = _matrix_latex(rows, env)
+        if latex:
+            # text next to a matrix is centred on it: use the middle of the first and last row
+            base = (rows[0]["base"] + rows[-1]["base"]) / 2
+            cur = [u for u in cur if u not in inner]
+            cur.append(Unit(L["x0"], R["x1"], L["top"], R["bot"], base, size, "atom", latex))
+        else:
+            base = statistics.median(r["base"] for r in rows)
+            cur += [token(L, base, size), token(R, base, size)]
+    for c in singles:                                  # unmatched bracket column: keep it as a plain sign
+        mates = [u for u in cur if c["top"] - 2 <= (u.y0 + u.y1) / 2 <= c["bot"] + 2 and u.size >= 10]
+        base = statistics.median(u.base for u in mates) if mates else (c["top"] + c["bot"]) / 2 + 3.5
+        cur.append(token(c, base, 12))
+    return cur
+
+
 # --------------------------------------------------------------------------- page -> lines -> questions
 def page_lines(page):
     units = page_units(page)
-    units = apply_fractions(units, fraction_bars(page))
+    units = apply_structures(units, fraction_bars(page), find_radicals(page), find_abs_bars(page))
+    units = apply_big_delims(units)
     units = apply_cases(units)
     return [build_row(r["units"]) for r in split_rows(units)]
 
@@ -488,7 +737,7 @@ def extract_exercise(pdf, pages_spec, exercise, lang):
 
     ex_pat = r"\s*\.\s*".join(re.escape(x) for x in exercise.split("."))   # "2 . 4" also matches
     start_re = re.compile(rf"^\s*{HEADING[lang]}\s*{ex_pat}(?!\d)")
-    stop_re = re.compile(rf"^\s*(?:{HEADING['en']}|{HEADING['ta']})\s*\d+\s*\.\s*\d+|^\s*\d+\.\d+\s+\S")
+    stop_re = re.compile(rf"^\s*(?:{HEADING['en']}|{HEADING['ta']})\s*\d+\s*\.\s*\d+|^\s*\d+\.\d+(?:\.\d+)?\s+\S")
     q_re = re.compile(r"^\s*(\d{1,2})\.\s*(.*)$")
 
     try:
@@ -550,8 +799,12 @@ def add_to_question(q, line):
 
 def squash(s):
     s = re.sub(r"\s+", " ", s).strip()
+    s = re.sub(r" (?=[ா-்])", "", s)              # Tamil: "வர ைக" -> "வரைக"
+    s = re.sub(r"([ா-்])\1", r"\1", s)            # Tamil: doubled vowel sign "கோோ" -> "கோ"
+    s = s.replace("வெ ட்", "வெட்").replace("வெ ளி", "வெளி")
     s = re.sub(r"`\s*(?=\d)", "₹", s)              # rupee symbol in old fonts
     s = re.sub(r"\s+([,.;:?])", r"\1", s)
+    s = re.sub(r"\$\s*\|\|\s*\$", r" \\parallel ", s)    # typed "AB || DC"
     return s
 
 
