@@ -21,6 +21,10 @@ logger = logging.getLogger(__name__)
 import app.web_answer_extract as wex 
 from starlette.concurrency import run_in_threadpool
 
+import re
+_WORD_RE = re.compile(r"[A-Za-z]{2,}")
+
+
 
 router = APIRouter(prefix="/admin/answers", tags=["Answers"])
 
@@ -46,6 +50,9 @@ def _user_id(user) -> int:
         raise HTTPException(401, "Could not find the logged-in user's id")
     return uid
 
+
+def _has_words(t):
+    return bool(_WORD_RE.search(re.sub(r"\$[^$]+\$", " ", t or "")))
 
 def require_teacher(user):
     if _role_name(user) not in ("teacher", "superadmin"):
@@ -90,7 +97,7 @@ def _fill_steps(db: Session, answer: Answer, steps_in, auto_translate: bool = Tr
             if t and t.step_text:
                 ts = t.step_text
             elif auto_translate:
-                ts = translate_text(db, s.step_text, lang)
+                ts = translate_text(db, s.step_text, lang) if _has_words(s.step_text) else s.step_text
             else:
                 ts = None
             step.translations.append(AnswerStepTranslation(language_code=lang, step_text=ts))

@@ -14,6 +14,7 @@ import argparse
 import json
 import re
 import sys
+import unicodedata
 
 from app.answer_extract import split_steps, to_latex_text
 from app.textbook_extract import SYMBOL_MAP
@@ -22,9 +23,18 @@ SYMBOLS = {k: v for k, v in SYMBOL_MAP.items() if k not in ("{", "}")}
 SYMBOLS.update({"Φ": "ϕ", "φ": "ϕ", "∅": "ϕ"}) 
 # SYMBOLS = {"∈": r" \in ", "∉": r" \notin ", "⇒": r" \Rightarrow ", "Φ": "ϕ", "φ": "ϕ",
 #            "⊂": r" \subset ", "⊆": r" \subseteq ", "≠": r" \neq ", "≤": r" \leq ", "≥": r" \geq ", "∅": "ϕ"}
-Q_RE = re.compile(r"^\s*(?:Question\s*|கேள்வி\s*)?(\d{1,2})\s*[.)]\s*(.*)$", re.I)
-SOL_RE = re.compile(r"^\s*(?:Answer|Solution|Sol|தீர்வு|விடை)\s*[:：.]\s*(.*)$", re.I)
+# question label: "Question 3." / "கேள்வி 3." / "Q3" (label word, separator optional) or a bare "3." / "3)"
+QL_RE = re.compile(r"^\s*(?:Question|Q|கேள்வி)\s*\.?\s*(\d{1,2})\s*[.):：\-]?\s*(.*)$", re.I)
+QB_RE = re.compile(r"^\s*(\d{1,2})\s*[.)]\s*(.*)$")
+# solution label: "Solution:" / "விடை :" / "தீர்வு" alone on a line, etc.
+SOL_RE = re.compile(r"^\s*(?:Answer|Ans|Solution|Sol|தீர்வு|விடை|விளக்கம்)\s*(?:[:：.\-]\s*(.*)|)$", re.I)
 STOP_RE = re.compile(r"^\s*(?:Samacheer Kalvi|Related|Share|Leave a|Post navigation|You may also like)", re.I)
+_HIDDEN = dict.fromkeys(map(ord, "\u200b\u200c\u200d\ufeff\u00ad"), None)
+
+
+def clean(line):
+    """for matching labels only: NFC, no zero-width characters, normal spaces"""
+    return unicodedata.normalize("NFC", line.replace("\xa0", " ").translate(_HIDDEN)).strip()
 
 
 def page_text(url=None, html_path=None):
@@ -55,32 +65,36 @@ def page_text(url=None, html_path=None):
 
 
 def parse(text, max_q=None):
-    out, cur, expected = {}, None, 1
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line:
-            continue
-        if STOP_RE.match(line) and cur is not None and cur["has_sol"]:
-            break
-        m = Q_RE.match(line)
-        if m and int(m.group(1)) == expected and not (cur and not cur["has_sol"] and cur["q"] and False):
+    lines = [(raw.strip(), clean(raw)) for raw in text.splitlines()]
+    lines = [(r, c) for r, c in lines if c]
+    # if the page labels its questions ("Question 3." / "கேள்வி 3."), a bare "2." inside a
+    # solution is a step, not the next question
+    labelled = any(QL_RE.match(c) for _, c in lines)
+    out, cur, expected, stopped = {}, None, 1, False
+    for raw, line in lines:
+        m = (QL_RE if labelled else QB_RE).match(line)
+        if m and int(m.group(1)) == expected:
             if max_q and expected > max_q:
                 break
             cur = {"q": m.group(2), "has_sol": False, "raw": []}
             out[expected] = cur
             expected += 1
+            stopped = False
             continue
-        if cur is None:
+        if cur is None or stopped:
+            continue
+        if STOP_RE.match(line) and cur["has_sol"]:
+            stopped = True        # footer/ad block: ignore it until the next real question appears
             continue
         s = SOL_RE.match(line)
         if s and not cur["has_sol"]:
             cur["has_sol"] = True
-            if s.group(1).strip():
+            if (s.group(1) or "").strip():
                 cur["raw"].append(s.group(1))
         elif cur["has_sol"]:
-            cur["raw"].append(line)
+            cur["raw"].append(raw)
         else:
-            cur["q"] += " " + line        # question continues on the next line
+            cur["q"] += " " + raw        # question continues on the next line
     return out
 
 
@@ -157,7 +171,12 @@ def main():
     ta = None
     if a.ta_url or a.ta_html:
         ta = parse(page_text(a.ta_url, a.ta_html), a.max_q)
-    data = build(a.exercise, parse(page_text(a.url, a.html), a.max_q), ta)
+    en = parse(page_text(a.url, a.html), a.max_q)
+    for name, d in (("English", en), ("Tamil", ta)):
+        if d is not None:
+            miss = [n for n, v in d.items() if not v["raw"]]
+            print(f"{name}: {len(d)} questions found, no solution text for: {miss or 'none'}")
+    data = build(a.exercise, en, ta)
     json.dump(data, open(a.out, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
     print(f"Wrote {a.out}: {len(data['exercises'][0]['answers'])} answers")
 
